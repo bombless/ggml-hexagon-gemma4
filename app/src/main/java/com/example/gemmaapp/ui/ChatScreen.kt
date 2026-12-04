@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.speech.tts.TextToSpeech
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -43,6 +44,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -69,6 +71,47 @@ fun ChatScreen(
     val context = LocalContext.current
     val composeView = LocalView.current
     val recordingStopRequested = remember { AtomicBoolean(false) }
+    var textToSpeechReady by remember { mutableStateOf(false) }
+    val textToSpeech = remember(context) {
+        TextToSpeech(context) { status ->
+            textToSpeechReady = status == TextToSpeech.SUCCESS
+        }
+    }
+    val spokenMessageIds = remember { mutableSetOf<String>() }
+
+    DisposableEffect(textToSpeech) {
+        onDispose {
+            textToSpeech.stop()
+            textToSpeech.shutdown()
+        }
+    }
+
+    // Only voice-originated questions trigger automatic speech. Keyboard chats
+    // remain silent, and the stable message id prevents duplicate playback.
+    LaunchedEffect(messages.lastOrNull()?.id, messages.lastOrNull()?.text, isGenerating, textToSpeechReady) {
+        val reply = messages.lastOrNull()
+        val voiceQuestion = messages.getOrNull(messages.lastIndex - 1)
+        if (!isGenerating && textToSpeechReady && reply?.sender == ChatMessage.Sender.MODEL &&
+            reply.text.isNotBlank() && voiceQuestion?.sender == ChatMessage.Sender.USER &&
+            voiceQuestion.text.startsWith("🎤 语音输入") && spokenMessageIds.add(reply.id)) {
+            val languageResult = textToSpeech.setLanguage(Locale.SIMPLIFIED_CHINESE)
+            if (languageResult != TextToSpeech.LANG_MISSING_DATA &&
+                languageResult != TextToSpeech.LANG_NOT_SUPPORTED) {
+                val spokenText = reply.text
+                    .replace(Regex("```[\\s\\S]*?```"), "代码块已省略")
+                    .replace(Regex("https?://\\S+"), "链接")
+                    .replace(Regex("[*_`#>]"), " ")
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+                if (spokenText.isNotBlank()) {
+                    textToSpeech.speak(spokenText, TextToSpeech.QUEUE_FLUSH, null, reply.id)
+                }
+            } else {
+                spokenMessageIds.remove(reply.id)
+                Toast.makeText(context, "当前设备未安装中文语音，请在系统设置中安装中文 TTS 语音", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
 
     fun beginVoiceRecording() {
         val sampleRate = 16_000
@@ -489,3 +532,4 @@ fun MessageBubble(
         }
     }
 }
+[exit status 0]

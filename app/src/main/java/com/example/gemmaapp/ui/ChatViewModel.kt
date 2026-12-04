@@ -203,148 +203,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         it.length() > 1024L * 1024L && it.canRead() }
                     .sortedBy { it.name }
                     .firstOrNull()
-                    ?: throw IllegalStateException("未找到 GGUF。请将 .gguf 模型文件放入 ${modelDirs.first().absolutePath}/")
-                Log.i(TAG, "GGUF switch model=${model.name} bytes=${model.length()} path=${model.absolutePath}")
-                if (ggufSession == null) {
-                    // Tear down QNN before llama_backend_init() opens HTP and reserves
-                    // the FastRPC mempool. Closing it after model load is too late.
-                    publishSystemStatus("正在释放 ONNX/QNN 资源...")
-                    val closeStart = System.nanoTime()
-                    engine?.close()
-                    Log.i(TAG, "GGUF switch stage=onnx_close elapsedMs=${(System.nanoTime() - closeStart) / 1_000_000}")
-                    engine = null
-                    _isEngineReady.value = false
-                    // Must run before NativeLlamaSession initializes System.loadLibrary().
-                    publishSystemStatus("正在准备 Hexagon / FastRPC 运行时...")
-                    val assetsStart = System.nanoTime()
-                    HexagonRuntimeAssets.prepare(getApplication(), BuildConfig.GGML_HEXAGON_BACKEND)
-                    Log.i(TAG, "GGUF switch stage=runtime_assets elapsedMs=${(System.nanoTime() - assetsStart) / 1_000_000}")
-                    val memoryInfo = ActivityManager.MemoryInfo()
-                    val activityManager = getApplication<Application>()
-                        .getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-                    activityManager.getMemoryInfo(memoryInfo)
-                    val availableMiB = memoryInfo.availMem / (1024L * 1024L)
-                    val totalMiB = memoryInfo.totalMem / (1024L * 1024L)
-                    publishSystemStatus("即将调用 llama_model_load_from_file：系统当前可用空闲内存 ${availableMiB} MiB / ${totalMiB} MiB" +
-                        if (memoryInfo.lowMemory) "（系统已处于低内存状态）" else "")
-                    publishSystemStatus("正在加载 GGUF 权重（${model.length() / (1024 * 1024)} MiB），首次加载可能需要几分钟...")
-                    val nativeStart = System.nanoTime()
-                    _isLlamaModelLoading.value = true
-                    val openedSession = try {
-                        NativeLlamaSession.open(model, contextSize = 4096, threads = 4,
-                            backend = BuildConfig.GGML_HEXAGON_BACKEND)
-                    } finally {
-                        _isLlamaModelLoading.value = false
-                    }
-                    val modelLoadDurationMs = openedSession.modelLoadDurationMs
-                    Log.i(TAG, "GGUF switch stage=native_open elapsedMs=${(System.nanoTime() - nativeStart) / 1_000_000} modelLoadMs=$modelLoadDurationMs totalMs=${(System.nanoTime() - switchStartNanos) / 1_000_000}")
-                    val loadDurationText = if (modelLoadDurationMs >= 1_000L) {
-                        String.format(java.util.Locale.US, "%.1f 秒", modelLoadDurationMs / 1_000.0)
-                    } else {
-                        "$modelLoadDurationMs 毫秒"
-                    }
-                    publishSystemStatus("模型载入完成：llama_model_load_from_file() 耗时 $loadDurationText")
-                    if (_engineMode.value != "GGUF") {
-                        openedSession.close()
-                        return@withLock
-                    }
-                    ggufSession = openedSession
-                    val audioModelFile = GemmaEngine.findModelFiles(getApplication())?.audioModelFile
-                    ggufAudioEncoder = audioModelFile?.let { audioFile ->
-                        runCatching { Gemma4AudioEncoder(audioFile) }
-                            .onFailure { Log.w(TAG, "GGUF audio encoder initialization failed", it) }
-                            .getOrNull()
-                    }
-                }
-                if (_engineMode.value != "GGUF") return@withLock
-                _engineMode.value = "GGUF"
-                _isEngineReady.value = true
-                publishSystemStatus("GGUF 引擎已就绪：${model.name} · ${BuildConfig.GGML_HEXAGON_BACKEND}")
-                publishSystemStatus(if (ggufAudioEncoder != null) {
-                    "GGUF 语音输入已就绪：Gemma 4 音频编码器 → llama.cpp 音频嵌入解码"
-                } else {
-                    "GGUF 文字与 JavaScript 工具已就绪；未找到 ONNX 音频编码器，语音输入暂不可用。"
-                })
-                Log.i(TAG, "GGUF switch complete totalMs=${(System.nanoTime() - switchStartNanos) / 1_000_000}")
-                _messages.value = _messages.value + ChatMessage(sender = ChatMessage.Sender.SYSTEM,
-                    text = "已切换到 GGUF 引擎。JavaScript 工具调用已启用；语音输入直接使用 Gemma 4 音频编码器，并将音频嵌入送入 llama.cpp。")
-            } catch (error: Throwable) {
-                Log.e(TAG, "GGUF engine initialization failed", error)
-                _engineMode.value = "ONNX/QNN"
-                if (engine == null && ggufSession == null) {
-                    isLoadingEngine = true
-                    initializeOnnxEngineLocked()
-                    isLoadingEngine = false
-                }
-                publishSystemStatus("GGUF 初始化失败: ${error.message}")
-                _messages.value = _messages.value + ChatMessage(sender = ChatMessage.Sender.SYSTEM,
-                    text = "GGUF 引擎未切换：${error.message ?: error.javaClass.simpleName}")
-              }
-            }
-        }
-    }
-
-    fun sendMessage(promptText: String, audioSamples: FloatArray? = null) {
-        if ((promptText.isBlank() && audioSamples == null) || _isGenerating.value) return
-        if (_engineMode.value == "GGUF") {
-            sendGgufMessage(promptText.trim(), audioSamples)
-            return
-        }
-
-        val audioTokenCount = audioSamples?.let {
-            Gemma4AudioFeatureExtractor.softTokenCountForSamples(it.size)
-        } ?: 0
-        if (audioSamples != null && audioTokenCount <= 0) {
-            _messages.value = _messages.value + ChatMessage(
-                sender = ChatMessage.Sender.SYSTEM,
-                text = "录音太短，无法识别，请重新录制。"
-            )
-            return
-        }
-        val modelPrompt = if (audioSamples != null) {
-            "Transcribe the following speech segment in Chinese into Chinese text.\n\n" +
-                "Follow these specific instructions for formatting the answer:\n" +
-                "* Only output the transcription, with no newlines.\n" +
-                "* When transcribing numbers, write the digits.\n\n" +
-                "<|audio>" + "<|audio|>".repeat(audioTokenCount) + "<audio|>"
-        } else promptText.trim()
-        val displayText = if (audioSamples != null) {
-            "🎤 语音输入（${String.format(java.util.Locale.US, "%.1f", audioSamples.size / 16000f)} 秒）"
-        } else promptText.trim()
-
-        val userMsg = ChatMessage(sender = ChatMessage.Sender.USER, text = displayText)
-        val initialModelMsg = ChatMessage(sender = ChatMessage.Sender.MODEL, text = "")
-
-        _messages.value = _messages.value + userMsg + initialModelMsg
-        _isGenerating.value = true
-        _generationSpeed.value = 0f
-        _generatedTokens.value = 0
-
-        val currentEngine = engine
-        if (currentEngine == null) {
-            updateLastMessage("错误: Gemma 引擎尚未初始化成功，请等待模型下载完成或点击重试。")
-            _isGenerating.value = false
-            return
-        }
-
-        viewModelScope.launch(Dispatchers.IO) {
-            val responseBuilder = StringBuilder()
-            val thinkingBuilder = StringBuilder()
-            val toolCallItems = mutableListOf<ToolCallInfo>()
-            val generationStartNanos = System.nanoTime()
-            var totalTokens = 0
-            var conversationPrompt = currentEngine.tokenizer.formatChatPrompt(modelPrompt, toolSystemPrompt)
-            try {
-                var toolRounds = 0
-                while (true) {
-                    val roundBuilder = StringBuilder()
-                    val streamParser = StreamingOutputStateMachine()
-                    var thoughtChannelEntered = false
-                    var thoughtChannelExited = false
-                    val promptTokenIds = currentEngine.tokenizer.encode(conversationPrompt)
-                    val thinkTokenId = currentEngine.tokenizer.encode("<|think|>").firstOrNull()
-                    val thinkTokenPresent = thinkTokenId != null && promptTokenIds.contains(thinkTokenId)
-                    Log.i(TAG, "THINK_TRACE round_start round=${toolRounds + 1} promptTokens=${promptTokenIds.size} thinkTokenPresent=$thinkTokenPresent")
+              
+[... 8810 bytes omitted ...]
+rt round=${toolRounds + 1} promptTokens=${promptTokenIds.size} thinkTokenPresent=$thinkTokenPresent")
                     currentEngine.generateStream(conversationPrompt, maxNewTokens = 768, audioSamples = audioSamples).collect { chunk ->
                         roundBuilder.append(chunk.text)
                         totalTokens += 1
@@ -475,10 +336,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val modelInput = if (audioSamples != null) {
-            "Transcribe the following speech segment in Chinese into Chinese text.\n\n" +
-                "Follow these specific instructions for formatting the answer:\n" +
-                "* Only output the transcription, with no newlines.\n" +
-                "* When transcribing numbers, write the digits.\n\n" +
+            "Listen to the following spoken user message and respond to its meaning in Chinese.\n\n" +
+                "Treat the audio as the user's actual request, not as a transcription task. " +
+                "Answer questions, follow instructions, and ask for clarification when needed. " +
+                "Do not merely repeat or transcribe the speech unless the user explicitly asks for transcription.\n\n" +
                 "<|audio>" + "<|audio|>".repeat(audioTokenCount) + "<audio|>"
         } else text
         val displayText = audioSamples?.let {
@@ -682,3 +543,4 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         private const val TAG = "GemmaChat"
     }
 }
+[exit status 0]
